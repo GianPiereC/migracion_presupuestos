@@ -17,7 +17,7 @@ import os
 # CONFIGURACIÓN
 # ============================================
 
-MONOLITO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/inacons_dev?retryWrites=true&w=majority"
+MONOLITO_URI = "mongodb+srv://rramos:i6ayjanM0U7KyGwa@cluster0.xinqt.mongodb.net/inacons2?retryWrites=true&w=majority"
 MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
 
 def extraer_nombre_db(uri: str) -> str:
@@ -46,8 +46,21 @@ MICROSERVICIO_DB = extraer_nombre_db(MICROSERVICIO_URI)
 # Obtener ID de presupuesto desde argumentos de línea de comandos
 ID_PRESUPUESTO_PRUEBA = ""
 if len(sys.argv) > 1:
-    ID_PRESUPUESTO_PRUEBA = sys.argv[1]
-    print(f"📝 ID de presupuesto recibido como argumento: {ID_PRESUPUESTO_PRUEBA}")
+    arg = sys.argv[1].strip()
+    # Validar que no sea un flag (no empiece con -)
+    # y que tenga formato válido de ID (empiece con PTO)
+    if arg.startswith('-'):
+        # Ignorar flags (como -f, --help, etc.)
+        print(f"⚠️  Flag ignorado: {arg} (los flags no son válidos como ID de presupuesto)")
+        print(f"   Para usar modo prueba, pasa un ID que empiece con PTO")
+        ID_PRESUPUESTO_PRUEBA = ""  # Asegurar que esté vacío
+    elif arg.startswith('PTO'):
+        ID_PRESUPUESTO_PRUEBA = arg
+        print(f"📝 ID de presupuesto recibido como argumento: {ID_PRESUPUESTO_PRUEBA}")
+    else:
+        print(f"⚠️  Argumento ignorado (no es un ID válido): {arg}")
+        print(f"   Los IDs válidos deben empezar con PTO")
+        ID_PRESUPUESTO_PRUEBA = ""  # Asegurar que esté vacío
 
 # Directorio donde se guardarán los JSON
 DIRECTORIO_JSON = "migrador/json_export"
