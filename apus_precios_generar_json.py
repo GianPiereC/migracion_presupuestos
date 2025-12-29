@@ -18,7 +18,8 @@ import os
 # ============================================
 
 MONOLITO_URI = "mongodb+srv://rramos:i6ayjanM0U7KyGwa@cluster0.xinqt.mongodb.net/inacons2?retryWrites=true&w=majority"
-MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
+MICROSERVICIO_URI="mongodb://localhost:27017/mibasededatostest"
+#MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
 
 def extraer_nombre_db(uri: str) -> str:
     """Extrae el nombre de la base de datos de la URI"""
@@ -506,6 +507,7 @@ def preparar_precios_compartidos_para_json(
     precios_preparados = []
     mapa_recurso_a_precio = {}  # recurso_id -> id_precio_recurso
     recursos_procesados = set()  # recurso_id ya procesados
+    ids_precio_escritos_este_presupuesto = set()  # id_precio_recurso ya escritos al JSON (para evitar duplicados)
     
     try:
         # Contar recursos únicos usados en los APUs
@@ -529,12 +531,80 @@ def preparar_precios_compartidos_para_json(
         precios_proyecto = mapa_precios_proyecto.get(id_proyecto, {})
         print(f"   💰 Precios existentes en monolito (por id_rec_comp_apu): {len(precios_proyecto)}")
         
-        # CORRECCIÓN: Agrupar precios del proyecto por recurso_id (no por id_rec_comp_apu)
-        # Esto garantiza que todos los presupuestos del mismo proyecto usen el mismo precio
-        precios_por_recurso_id = {}  # recurso_id -> {precio, fecha_creacion, id_rec_comp_apu, descripcion}
+        # LOG para modo prueba: mostrar información del proyecto
+        if ID_PRESUPUESTO_PRUEBA:
+            presupuestos_del_proyecto = mapa_presupuestos_por_proyecto.get(id_proyecto, [])
+            print(f"   📊 Presupuestos en este proyecto: {len(presupuestos_del_proyecto)}")
+            if len(presupuestos_del_proyecto) > 1:
+                print(f"      ⚠️ Este proyecto tiene {len(presupuestos_del_proyecto)} presupuestos")
+                print(f"      ℹ️ Los precios del proyecto se aplicarán a cada presupuesto cuando se procese")
+                print(f"      ℹ️ Presupuesto actual: {id_presupuesto_hijo}")
+                print(f"      ℹ️ Otros presupuestos del proyecto: {[p for p in presupuestos_del_proyecto if p != id_presupuesto_hijo][:5]}")
+            else:
+                print(f"      ✅ Este proyecto tiene solo 1 presupuesto")
+        
+        # CORRECCIÓN: NO agrupar por recurso_id, procesar TODOS los precios como en test_apus_precios.py
+        # Esto garantiza que se use el precio correcto para cada id_rec_comp_apu
+        # Cuando hay múltiples id_rec_comp_apu para el mismo recurso_id, se procesan todos
+        # y se actualiza el precio del microservicio con el precio del monolito correspondiente
         log_precios_monolito = []  # Para el minilog
         
-        for id_rec_comp_apu, precio_monolito in precios_proyecto.items():
+        # PASO 1: Procesar TODOS los precios del monolito (sin agrupar, como test_apus_precios.py)
+        precios_desde_monolito = 0
+        precios_actualizados = 0
+        precios_sin_cambio = 0
+        recursos_con_precio_monolito = set()  # Para verificar en PASO 2 si un recurso ya tiene precio del monolito
+        
+        # DEBUG: Contar cuántos id_rec_comp_apu se procesan para cada recurso_id
+        if ID_PRESUPUESTO_PRUEBA:
+            recurso_id_contador_procesados = {}  # recurso_id -> contador
+            recurso_id_contador_actualizados = {}  # recurso_id -> contador
+        
+        # DEBUG: Contar cuántos id_rec_comp_apu hay por recurso_id
+        if ID_PRESUPUESTO_PRUEBA:
+            recurso_id_a_id_rec_comp_apu = {}  # recurso_id -> lista de id_rec_comp_apu
+            for id_rec_comp_apu_raw, precio_monolito in precios_proyecto.items():
+                if not isinstance(precio_monolito, dict):
+                    continue
+                precio_monolito_valor = precio_monolito.get("precio", 0)
+                if precio_monolito_valor <= 0:
+                    continue
+                id_rec_comp_apu = str(id_rec_comp_apu_raw)
+                recurso_comp_apu = mapa_recurso_comp_apu.get(id_rec_comp_apu)
+                if not recurso_comp_apu:
+                    continue
+                recurso_id_from_comp = recurso_comp_apu.get("recurso_id")
+                if not recurso_id_from_comp:
+                    continue
+                recurso_id_objectid_str = str(recurso_id_from_comp)
+                recurso_id_str = mapa_id_a_recurso_id.get(recurso_id_objectid_str, recurso_id_objectid_str)
+                if recurso_id_str not in recurso_id_a_id_rec_comp_apu:
+                    recurso_id_a_id_rec_comp_apu[recurso_id_str] = []
+                recurso_id_a_id_rec_comp_apu[recurso_id_str].append(id_rec_comp_apu)
+            
+            # Mostrar recursos con múltiples id_rec_comp_apu
+            recursos_con_multiples = {k: v for k, v in recurso_id_a_id_rec_comp_apu.items() if len(v) > 1}
+            if recursos_con_multiples:
+                print(f"\n   🔍 DEBUG: Recursos con múltiples id_rec_comp_apu: {len(recursos_con_multiples)}")
+                for recurso_id_str, lista_id_rec_comp_apu in list(recursos_con_multiples.items())[:5]:
+                    print(f"      recurso_id={recurso_id_str}: {len(lista_id_rec_comp_apu)} id_rec_comp_apu")
+        
+        for id_rec_comp_apu_raw, precio_monolito in precios_proyecto.items():
+            if not isinstance(precio_monolito, dict):
+                continue
+                
+            precio_monolito_valor = precio_monolito.get("precio", 0)
+            if precio_monolito_valor <= 0:
+                continue
+            
+            # Normalizar id_rec_comp_apu
+            from bson import ObjectId
+            if isinstance(id_rec_comp_apu_raw, ObjectId):
+                id_rec_comp_apu = str(id_rec_comp_apu_raw)
+            else:
+                id_rec_comp_apu = str(id_rec_comp_apu_raw)
+            
+            # Obtener recurso_id desde recurso_composicion_apu
             recurso_comp_apu = mapa_recurso_comp_apu.get(id_rec_comp_apu)
             if not recurso_comp_apu:
                 continue
@@ -543,101 +613,108 @@ def preparar_precios_compartidos_para_json(
             if not recurso_id_from_comp:
                 continue
             
-            # El recurso_id en recurso_comp_apu es el _id del recurso (ObjectId)
-            # Usar el mapa para convertir _id a recurso_id (string numérico) sin consultar BD
-            recurso_id_str = None
-            recurso_id_from_comp_str = str(recurso_id_from_comp)
+            # Convertir _id a recurso_id usando el mapa
+            recurso_id_objectid_str = str(recurso_id_from_comp)
+            recurso_id_str = mapa_id_a_recurso_id.get(recurso_id_objectid_str, recurso_id_objectid_str)
             
-            # Buscar en el mapa primero (más rápido)
-            if recurso_id_from_comp_str in mapa_id_a_recurso_id:
-                recurso_id_str = mapa_id_a_recurso_id[recurso_id_from_comp_str]
-            else:
-                # Si no está en el mapa, intentar usar el recurso_id_from_comp directamente
-                # (puede ser que ya sea un recurso_id numérico)
-                recurso_id_str = recurso_id_from_comp_str
+            # Usar el ObjectId original para búsquedas y guardado
+            recurso_id_para_guardar = recurso_id_from_comp
             
-            if not recurso_id_str:
-                continue
+            # Buscar precio en microservicio usando AMBOS formatos (como test_apus_precios.py):
+            # 1. ObjectId original como string (formato del microservicio)
+            recurso_id_objectid_str = str(recurso_id_from_comp)
+            # 2. Número convertido (formato del mapa)
+            recurso_id_numero_str = str(recurso_id_str)
             
-            # LOG DEBUG: Ver qué recurso_id tiene cada recurso_comp_apu
-            if ID_PRESUPUESTO_PRUEBA:
-                nombre_recurso = recurso_comp_apu.get("nombre", "N/A")
-                print(f"      [DEBUG] id_rec_comp_apu: {id_rec_comp_apu}, recurso_id_from_comp: {recurso_id_from_comp}, recurso_id_str: {recurso_id_str}, nombre: {nombre_recurso[:50]}")
+            # Construir claves para búsqueda
+            recurso_id_para_guardar_str = recurso_id_objectid_str
+            clave_duplicado_objectid = f"{id_presupuesto_hijo}_{recurso_id_objectid_str}"
+            clave_duplicado_numero = f"{id_presupuesto_hijo}_{recurso_id_numero_str}"
             
-            precio_valor = precio_monolito.get("precio", 0)
-            fecha_creacion = precio_monolito.get("fecha_creacion", "")
-            descripcion = recurso_comp_apu.get("nombre", "")
+            # DEBUG: Mostrar búsqueda solo para los primeros 3 recursos cuando hay ID_PRESUPUESTO_PRUEBA
+            if ID_PRESUPUESTO_PRUEBA and precios_desde_monolito < 3:
+                print(f"\n   🔍 DEBUG BÚSQUEDA PRECIO #{precios_desde_monolito + 1}:")
+                print(f"      recurso_id_str: {recurso_id_str}")
+                print(f"      recurso_id_para_guardar_str (ObjectId): {recurso_id_objectid_str}")
+                print(f"      recurso_id_numero_str: {recurso_id_numero_str}")
+                print(f"      clave_duplicado_objectid: {clave_duplicado_objectid}")
+                print(f"      clave_duplicado_numero: {clave_duplicado_numero}")
+                print(f"      precio_monolito_valor: {precio_monolito_valor}")
+                print(f"      ¿clave_objectid en ids_precios_existentes? {clave_duplicado_objectid in ids_precios_existentes}")
+                print(f"      ¿clave_numero en ids_precios_existentes? {clave_duplicado_numero in ids_precios_existentes}")
+                # Mostrar algunas claves de ejemplo del mapa para comparar
+                claves_ejemplo = list(ids_precios_existentes)[:3]
+                print(f"      Ejemplos de claves en mapa: {claves_ejemplo}")
             
-            # Si ya existe un precio para este recurso_id, usar el más reciente
-            if recurso_id_str in precios_por_recurso_id:
-                fecha_existente = precios_por_recurso_id[recurso_id_str].get("fecha_creacion", "")
-                # Si el nuevo es más reciente, actualizar
-                if fecha_creacion > fecha_existente:
-                    precios_por_recurso_id[recurso_id_str] = {
-                        "precio": precio_valor,
-                        "fecha_creacion": fecha_creacion,
-                        "id_rec_comp_apu": id_rec_comp_apu,
-                        "descripcion": descripcion
-                    }
-            else:
-                # Primera vez que vemos este recurso_id
-                precios_por_recurso_id[recurso_id_str] = {
-                    "precio": precio_valor,
-                    "fecha_creacion": fecha_creacion,
-                    "id_rec_comp_apu": id_rec_comp_apu,
-                    "descripcion": descripcion
-                }
-        
-        print(f"   💰 Precios únicos por recurso_id en proyecto: {len(precios_por_recurso_id)}")
-        
-        # PASO 1: Procesar recursos que YA tienen precio en el monolito (agrupados por recurso_id)
-        precios_desde_monolito = 0
-        precios_actualizados = 0
-        
-        for recurso_id_str, precio_info in precios_por_recurso_id.items():
-            precio_monolito_valor = precio_info["precio"]
-            
-            # Obtener recurso_comp_apu para obtener el ObjectId original
-            id_rec_comp_apu_original = precio_info.get("id_rec_comp_apu")
-            recurso_comp_apu_original = None
-            recurso_id_objectid = None  # ObjectId original para guardar en precio compartido
-            if id_rec_comp_apu_original:
-                recurso_comp_apu_original = mapa_recurso_comp_apu.get(id_rec_comp_apu_original)
-                if recurso_comp_apu_original:
-                    # Obtener el ObjectId original (el frontend lo necesita para reconocer el mismo recurso)
-                    recurso_id_objectid = recurso_comp_apu_original.get("recurso_id")
-            
-            # Usar el ObjectId original para búsquedas y guardado (igual que el archivo antiguo)
-            recurso_id_para_guardar = recurso_id_objectid if recurso_id_objectid else recurso_id_str
-            
-            # Verificar si ya existe un precio para este recurso en este presupuesto
-            recurso_id_para_guardar_str = str(recurso_id_para_guardar) if not isinstance(recurso_id_para_guardar, str) else recurso_id_para_guardar
-            clave_duplicado = f"{id_presupuesto_hijo}_{recurso_id_para_guardar_str}"
             precio_anterior = None
-            if clave_duplicado in ids_precios_existentes:
-                # Ya existe, verificar el precio anterior desde el mapa en memoria
-                precio_existente = mapa_precios_existentes.get(clave_duplicado)
+            id_precio_recurso_existente = None
+            precio_necesita_actualizacion = False
+            encontrado_con = None  # Para logs: "objectid" o "numero" o None
+            
+            # Intentar primero con ObjectId original (formato más común en microservicio)
+            if clave_duplicado_objectid in ids_precios_existentes:
+                precio_existente = mapa_precios_existentes.get(clave_duplicado_objectid)
                 if precio_existente:
+                    encontrado_con = "objectid"
                     precio_anterior = precio_existente.get("precio", 0)
-                    # Usar el id_precio_recurso existente pero crear nuevo documento con precio del monolito
                     id_precio_recurso_existente = precio_existente.get("id_precio_recurso")
+            # Si no se encuentra, intentar con el número convertido
+            elif clave_duplicado_numero in ids_precios_existentes:
+                precio_existente = mapa_precios_existentes.get(clave_duplicado_numero)
+                if precio_existente:
+                    encontrado_con = "numero"
+                    precio_anterior = precio_existente.get("precio", 0)
+                    id_precio_recurso_existente = precio_existente.get("id_precio_recurso")
+            
+            # Si encontramos un precio existente, verificar si necesita actualización
+            if id_precio_recurso_existente:
+                # DEBUG: Mostrar comparación para los primeros 3 cuando hay ID_PRESUPUESTO_PRUEBA
+                if ID_PRESUPUESTO_PRUEBA and precios_desde_monolito < 3:
+                    diferencia = abs(precio_anterior - precio_monolito_valor)
+                    print(f"      ✅ ENCONTRADO con {encontrado_con}: id_precio_recurso={id_precio_recurso_existente}, precio_anterior={precio_anterior}")
+                    print(f"      Comparación: precio_anterior={precio_anterior:.2f} vs precio_monolito={precio_monolito_valor:.2f}, diferencia={diferencia:.2f}")
+                
+                # Si el precio del monolito es diferente, marcar para actualizar
+                # IMPORTANTE: Contar CADA id_rec_comp_apu que tenga precio diferente (igual que el test)
+                if abs(precio_anterior - precio_monolito_valor) > 0.01:
+                    precio_necesita_actualizacion = True
+                    # INCREMENTAR CONTADOR AQUÍ (igual que el test) - cada id_rec_comp_apu cuenta
+                    precios_actualizados += 1
+                    # DEBUG: Log TODOS los id_rec_comp_apu que se actualizan
+                    if ID_PRESUPUESTO_PRUEBA:
+                        print(f"      ✅ CONTADO ACTUALIZACIÓN: {id_rec_comp_apu}, recurso_id={recurso_id_str}, precio: {precio_anterior:.2f} -> {precio_monolito_valor:.2f}")
+                    
+                    # ACTUALIZAR en memoria para que los siguientes id_rec_comp_apu vean el precio actualizado
+                    # (igual que el test) - esto permite contar correctamente múltiples actualizaciones en cadena
+                    if encontrado_con == "objectid":
+                        if clave_duplicado_objectid in mapa_precios_existentes:
+                            mapa_precios_existentes[clave_duplicado_objectid]["precio"] = precio_monolito_valor
+                    elif encontrado_con == "numero":
+                        if clave_duplicado_numero in mapa_precios_existentes:
+                            mapa_precios_existentes[clave_duplicado_numero]["precio"] = precio_monolito_valor
+                else:
+                    # Precio es igual, no crear duplicado
+                    precios_sin_cambio += 1
+                    if ID_PRESUPUESTO_PRUEBA and precios_sin_cambio <= 3:
+                        print(f"      ⏭️  NO ACTUALIZA #{precios_sin_cambio}: {id_rec_comp_apu}, precio igual ({precio_anterior:.2f} = {precio_monolito_valor:.2f})")
+                    # Guardar en el mapa para uso en APUs (actualizar si ya existe)
                     recurso_id_para_mapa = recurso_id_para_guardar_str
                     mapa_recurso_a_precio[recurso_id_para_mapa] = id_precio_recurso_existente
-                    # Continuar para crear el precio con el valor del monolito
-                    if abs(precio_anterior - precio_monolito_valor) > 0.01:
-                        precios_actualizados += 1
-                else:
-                    # No se encontró en BD, pero está marcado como existente, continuar normalmente
-                    recursos_procesados.add(recurso_id_str)
+                    recursos_con_precio_monolito.add(recurso_id_str)
+                    precios_desde_monolito += 1
                     continue
+            else:
+                # No se encontró precio existente - creará precio nuevo
+                # Mostrar log solo para los primeros 3 nuevos
+                if ID_PRESUPUESTO_PRUEBA and precios_desde_monolito < 3:
+                    print(f"      ❌ NO ENCONTRADO: creará precio nuevo")
             
-            # Obtener información del recurso (igual que el archivo antiguo)
+            # Obtener información del recurso
             recurso_info = mapa_recursos.get(recurso_id_str, {})
-            
             codigo_recurso = recurso_info.get("codigo", "")
-            # Usar siempre el nombre desde recurso_comp_apu (es más confiable que la descripción del mapa)
-            # Solo usar descripción del mapa como fallback si no hay nombre en recurso_comp_apu
-            nombre_desde_comp = recurso_comp_apu_original.get("nombre", "") if recurso_comp_apu_original else ""
+            
+            # Usar siempre el nombre desde recurso_comp_apu (es más confiable)
+            nombre_desde_comp = recurso_comp_apu.get("nombre", "")
             descripcion_desde_mapa = recurso_info.get("descripcion", "")
             
             if nombre_desde_comp and nombre_desde_comp.strip() != "":
@@ -646,95 +723,149 @@ def preparar_precios_compartidos_para_json(
                 descripcion_recurso = descripcion_desde_mapa
             tipo_recurso = recurso_info.get("tipo", "MATERIAL")
             
-            # LOG DETALLADO PARA DEBUG (solo en modo prueba)
-            if ID_PRESUPUESTO_PRUEBA:
-                tipo_costo_recurso_id_recurso = recurso_info.get("tipo_costo_recurso_id", "N/A")
-                
-                # Usar mapa_tipos_info en lugar de consultar BD
-                nombre_tipo_debug = "N/A"
-                codigo_tipo_debug = "N/A"
-                
-                if tipo_costo_recurso_id_recurso != "N/A" and tipo_costo_recurso_id_recurso:
-                    tipo_info_debug = mapa_tipos_info.get(tipo_costo_recurso_id_recurso)
-                    if tipo_info_debug:
-                        nombre_tipo_debug = tipo_info_debug.get("nombre", "N/A")
-                        codigo_tipo_debug = tipo_info_debug.get("codigo", "N/A")
-                
-                print(f"      🔍 DEBUG RECURSO: {recurso_id_str} ({codigo_recurso})")
-                print(f"         Descripcion: {descripcion_recurso[:60]}")
-                print(f"         tipo_costo_recurso_id: {tipo_costo_recurso_id_recurso}")
-                print(f"         Tipo Costo BD: {nombre_tipo_debug} (codigo: {codigo_tipo_debug})")
-                print(f"         Tipo mapeado final: {tipo_recurso}")
-                print(f"         Motivo: Obtenido desde mapa_recursos[{recurso_id_str}]['tipo']")
-                print()
-            
             # Obtener unidad desde recurso_composicion_apu o recurso
             unidad_nombre = "UND"
-            id_rec_comp_apu = precio_info.get("id_rec_comp_apu")
-            if id_rec_comp_apu:
-                recurso_comp_apu = mapa_recurso_comp_apu.get(id_rec_comp_apu)
-                if recurso_comp_apu:
-                    unidad_id = recurso_comp_apu.get("unidad_id") or recurso_info.get("unidad_id")
-                    if unidad_id:
-                        try:
-                            if isinstance(unidad_id, str):
-                                unidad_id_obj = ObjectId(unidad_id)
-                            else:
-                                unidad_id_obj = unidad_id
-                            unidad_nombre = mapa_unidades.get(unidad_id_obj, "UND")
-                        except:
-                            unidad_nombre = "UND"
-            
-            # IMPORTANTE: Guardar el ObjectId original en recurso_id para que el frontend lo reconozca
-            # (igual que el archivo antiguo)
-            recurso_id_para_guardar = recurso_id_objectid if recurso_id_objectid else recurso_id_str
+            unidad_id = recurso_comp_apu.get("unidad_id") or recurso_info.get("unidad_id")
+            if unidad_id:
+                try:
+                    if isinstance(unidad_id, str):
+                        unidad_id_obj = ObjectId(unidad_id)
+                    else:
+                        unidad_id_obj = unidad_id
+                    unidad_nombre = mapa_unidades.get(unidad_id_obj, "UND")
+                except:
+                    unidad_nombre = "UND"
             
             # Crear precio compartido solo para el presupuesto actual
-            # Si hay precio de proyecto, se aplicará el mismo precio a este presupuesto
-            # (Los otros presupuestos del mismo proyecto recibirán el precio cuando se procesen)
-            recurso_id_para_guardar_str = str(recurso_id_para_guardar) if not isinstance(recurso_id_para_guardar, str) else recurso_id_para_guardar
+            recurso_id_para_guardar_str = recurso_id_objectid_str
             clave_duplicado_final = f"{id_presupuesto_hijo}_{recurso_id_para_guardar_str}"
             
-            if clave_duplicado_final not in ids_precios_existentes:
-                # Generar nuevo ID de precio
+            # NO verificar duplicados aquí - permitir que todos los id_rec_comp_apu para el mismo recurso_id
+            # se procesen y cuenten, como en el test. Esto asegura que se cuenten todas las actualizaciones.
+            
+            # Si necesita actualización, SIEMPRE crear el documento (incluso si ya está en ids_precios_existentes)
+            # Esto permite que múltiples id_rec_comp_apu para el mismo recurso_id se cuenten correctamente
+            if precio_necesita_actualizacion and id_precio_recurso_existente:
+                # Usar el id_precio_recurso existente para actualizar el precio
+                id_precio_recurso = id_precio_recurso_existente
+                # DEBUG: Log cuando se procesa una actualización
+                if ID_PRESUPUESTO_PRUEBA:
+                    if clave_duplicado_final in ids_precios_existentes:
+                        print(f"      ⚠️ DEBUG: clave_duplicado_final YA ESTÁ en ids_precios_existentes, pero necesita actualización - creará documento de actualización")
+            elif not id_precio_recurso_existente and clave_duplicado_final not in ids_precios_existentes:
+                # Generar nuevo ID de precio solo si no existe y no está en ids_precios_existentes
                 id_precio_recurso = generar_siguiente_id_precio_recurso()
-                
-                precio_destino = {
-                    "_id": ObjectId(),
-                    "id_precio_recurso": id_precio_recurso,
-                    "id_presupuesto": id_presupuesto_hijo,
-                    "recurso_id": recurso_id_para_guardar,
-                    "codigo_recurso": codigo_recurso,
-                    "descripcion": descripcion_recurso,
-                    "unidad": unidad_nombre,
-                    "tipo_recurso": tipo_recurso,
-                    "precio": precio_monolito_valor,  # Precio del proyecto
-                    "fecha_actualizacion": precio_info.get("fecha_creacion", obtener_fecha_actual()),
-                    "usuario_actualizo": "migracion"
-                }
-                
+            else:
+                # Ya existe y no necesita actualización (no debería llegar aquí por el continue anterior)
+                if ID_PRESUPUESTO_PRUEBA:
+                    print(f"      ⚠️ DEBUG: clave_duplicado_final ya está en ids_precios_existentes y NO necesita actualización - SALTANDO")
+                recursos_con_precio_monolito.add(recurso_id_str)
+                precios_desde_monolito += 1
+                continue
+            
+            # Crear documento de precio (nuevo o actualizado)
+            precio_destino = {
+                "_id": ObjectId(),
+                "id_precio_recurso": id_precio_recurso,
+                "id_presupuesto": id_presupuesto_hijo,
+                "recurso_id": recurso_id_para_guardar,
+                "codigo_recurso": codigo_recurso,
+                "descripcion": descripcion_recurso,
+                "unidad": unidad_nombre,
+                "tipo_recurso": tipo_recurso,
+                "precio": precio_monolito_valor,  # Precio del proyecto (actualizado si existía)
+                "fecha_actualizacion": precio_monolito.get("fecha_creacion", obtener_fecha_actual()),
+                "usuario_actualizo": "migracion"
+            }
+            
+            # Solo agregar al JSON si este id_precio_recurso NO se ha escrito ya para este presupuesto
+            # Esto evita duplicados cuando múltiples id_rec_comp_apu actualizan el mismo recurso_id en cadena
+            if id_precio_recurso not in ids_precio_escritos_este_presupuesto:
                 precios_preparados.append(precio_destino)
+                ids_precio_escritos_este_presupuesto.add(id_precio_recurso)
+            else:
+                # Actualizar el documento existente en la lista (reemplazar con el precio más reciente)
+                for i, precio_doc in enumerate(precios_preparados):
+                    if precio_doc.get("id_precio_recurso") == id_precio_recurso:
+                        precios_preparados[i] = precio_destino
+                        break
+            
+            # El contador ya se incrementó arriba cuando se detectó precio_necesita_actualizacion
+            # Solo mostrar logs cuando está en modo prueba
+            if precio_necesita_actualizacion:
+                # DEBUG: Contar actualizaciones por recurso_id
+                if ID_PRESUPUESTO_PRUEBA:
+                    if recurso_id_str not in recurso_id_contador_actualizados:
+                        recurso_id_contador_actualizados[recurso_id_str] = 0
+                    recurso_id_contador_actualizados[recurso_id_str] += 1
+                
+                # Mostrar log para todas las actualizaciones cuando está en modo prueba
+                if ID_PRESUPUESTO_PRUEBA:
+                    print(f"\n   🔄 ACTUALIZACIÓN #{precios_actualizados}:")
+                    print(f"      id_rec_comp_apu: {id_rec_comp_apu}")
+                    print(f"      recurso_id_str: {recurso_id_str}")
+                    print(f"      clave_duplicado_final: {clave_duplicado_final}")
+                    print(f"      ¿clave_duplicado_final en ids_precios_existentes ANTES?: {clave_duplicado_final in ids_precios_existentes}")
+                    if precio_anterior is not None:
+                        print(f"      precio_anterior: {precio_anterior:.2f} -> precio_monolito: {precio_monolito_valor:.2f}")
+                        print(f"      diferencia: {abs(precio_anterior - precio_monolito_valor):.2f}")
+                    print(f"      id_precio_recurso: {id_precio_recurso}")
+                    print(f"      ✅ DOCUMENTO CREADO/ACTUALIZADO - contador ya incrementado a {precios_actualizados}")
+                    print(f"      📊 Este recurso_id tiene {recurso_id_contador_actualizados.get(recurso_id_str, 0)} actualizaciones hasta ahora")
+            
+            # Agregar a ids_precios_existentes SOLO si no estaba ya (para permitir múltiples actualizaciones del mismo precio)
+            if clave_duplicado_final not in ids_precios_existentes:
                 ids_precios_existentes.add(clave_duplicado_final)
-                
-                # Guardar en el mapa para uso en APUs
-                recurso_id_para_mapa = recurso_id_para_guardar_str
-                if recurso_id_para_mapa not in mapa_recurso_a_precio:
-                    mapa_recurso_a_precio[recurso_id_para_mapa] = id_precio_recurso
-                
-                # Agregar al minilog
-                log_precios_monolito.append({
+            
+            # Guardar en el mapa para uso en APUs
+            recurso_id_para_mapa = recurso_id_para_guardar_str
+            if recurso_id_para_mapa not in mapa_recurso_a_precio:
+                mapa_recurso_a_precio[recurso_id_para_mapa] = id_precio_recurso
+            
+            # Agregar al minilog (solo para actualizaciones o creaciones nuevas)
+            if precio_necesita_actualizacion or not id_precio_recurso_existente:
+                log_item = {
                     "recurso_id": recurso_id_str,
                     "descripcion": descripcion_recurso[:50],
                     "precio_monolito": precio_monolito_valor,
-                    "accion": "CREADO"
-                })
-                
-                recursos_procesados.add(recurso_id_str)
-                precios_desde_monolito += 1
+                    "accion": "ACTUALIZADO" if precio_necesita_actualizacion else "CREADO"
+                }
+                if precio_necesita_actualizacion and precio_anterior is not None:
+                    log_item["precio_anterior"] = precio_anterior
+                log_precios_monolito.append(log_item)
+            
+            recursos_con_precio_monolito.add(recurso_id_str)
+            # DEBUG: Contar procesados por recurso_id
+            if ID_PRESUPUESTO_PRUEBA:
+                if recurso_id_str not in recurso_id_contador_procesados:
+                    recurso_id_contador_procesados[recurso_id_str] = 0
+                recurso_id_contador_procesados[recurso_id_str] += 1
+            precios_desde_monolito += 1
         
-        print(f"   ✅ Precios compartidos creados desde monolito: {precios_desde_monolito}")
+        print(f"   ✅ Precios compartidos procesados desde monolito: {precios_desde_monolito}")
         if precios_actualizados > 0:
             print(f"   🔄 Precios actualizados con precio del proyecto: {precios_actualizados}")
+        
+        # DEBUG: Mostrar resumen de recursos con múltiples actualizaciones
+        if ID_PRESUPUESTO_PRUEBA and recurso_id_contador_actualizados:
+            recursos_con_multiples_actualizaciones = {k: v for k, v in recurso_id_contador_actualizados.items() if v > 1}
+            if recursos_con_multiples_actualizaciones:
+                print(f"\n   🔍 DEBUG: Recursos con múltiples actualizaciones: {len(recursos_con_multiples_actualizaciones)}")
+                for recurso_id_str, contador in list(recursos_con_multiples_actualizaciones.items())[:10]:
+                    total_procesados = recurso_id_contador_procesados.get(recurso_id_str, 0)
+                    print(f"      recurso_id={recurso_id_str}: {contador} actualizaciones de {total_procesados} procesados")
+        
+        # LOG para modo prueba: resumen de actualización
+        if ID_PRESUPUESTO_PRUEBA:
+            precios_nuevos_creados = precios_desde_monolito - precios_actualizados - precios_sin_cambio
+            print(f"\n   📊 RESUMEN DE ACTUALIZACIÓN DE PRECIOS:")
+            print(f"      - Precios del proyecto monolito: {precios_desde_monolito}")
+            print(f"      - Precios encontrados en microservicio: {precios_actualizados + precios_sin_cambio}")
+            print(f"      - Precios actualizados (diferentes): {precios_actualizados}")
+            print(f"      - Precios sin cambio (iguales): {precios_sin_cambio}")
+            print(f"      - Precios nuevos creados: {precios_nuevos_creados}")
+            print(f"      ℹ️ NOTA: Los precios del proyecto se aplican a cada presupuesto cuando se procesa")
+            print(f"      ℹ️ Si este proyecto tiene varios presupuestos, cada uno recibirá estos precios al procesarse")
         
         # MINILOG: Mostrar algunos ejemplos de precios del monolito aplicados
         if log_precios_monolito:
@@ -795,8 +926,8 @@ def preparar_precios_compartidos_para_json(
                 if recurso_id_str in recursos_procesados:
                     continue
                 
-                # Verificar si tiene precio en el monolito (ahora agrupado por recurso_id)
-                if recurso_id_str in precios_por_recurso_id:
+                # Verificar si tiene precio en el monolito (ya procesado en el PASO 1)
+                if recurso_id_str in recursos_con_precio_monolito:
                     # Ya se procesó en el PASO 1, saltar
                     continue
                 
@@ -843,30 +974,6 @@ def preparar_precios_compartidos_para_json(
                         motivo_correccion_sin_precio = f"Corregido por unidad '{unidad_nombre}' (hm = EQUIPO)"
                     else:
                         motivo_correccion_sin_precio = f"Tipo desde mapa_recursos (unidad '{unidad_nombre}' no requiere correccion)"
-                    
-                    # LOG DETALLADO PARA DEBUG (solo en modo prueba)
-                    if ID_PRESUPUESTO_PRUEBA:
-                        tipo_costo_recurso_id_recurso = recurso_info.get("tipo_costo_recurso_id", "N/A")
-                        
-                        # Usar mapa_tipos_info en lugar de consultar BD
-                        nombre_tipo_debug = "N/A"
-                        codigo_tipo_debug = "N/A"
-                        
-                        if tipo_costo_recurso_id_recurso != "N/A" and tipo_costo_recurso_id_recurso:
-                            tipo_info_debug = mapa_tipos_info.get(tipo_costo_recurso_id_recurso)
-                            if tipo_info_debug:
-                                nombre_tipo_debug = tipo_info_debug.get("nombre", "N/A")
-                                codigo_tipo_debug = tipo_info_debug.get("codigo", "N/A")
-                        
-                        print(f"      🔍 DEBUG RECURSO SIN PRECIO: {recurso_id_str} ({codigo_recurso})")
-                        print(f"         Descripcion: {descripcion_recurso[:60]}")
-                        print(f"         tipo_costo_recurso_id: {tipo_costo_recurso_id_recurso}")
-                        print(f"         Tipo Costo BD: {nombre_tipo_debug} (codigo: {codigo_tipo_debug})")
-                        print(f"         Tipo inicial desde mapa: {tipo_recurso_original_sin_precio}")
-                        print(f"         Unidad: {unidad_nombre}")
-                        print(f"         Tipo final asignado: {tipo_recurso}")
-                        print(f"         Motivo: {motivo_correccion_sin_precio}")
-                        print()
                     
                     recursos_sin_precio[recurso_id_str] = {
                         "recurso_id": recurso_id_from_comp,  # ObjectId original (igual que el archivo antiguo)
@@ -1103,16 +1210,6 @@ def preparar_apus_para_json(
                 # Obtener información del recurso
                 recurso_info = mapa_recursos.get(recurso_id_str, {})
                 
-                # DEBUG: Verificar si el recurso está en el mapa
-                if ID_PRESUPUESTO_PRUEBA:
-                    esta_en_mapa = recurso_id_str in mapa_recursos
-                    print(f"      [DEBUG MAPA] recurso_id_str: {recurso_id_str}, ¿está en mapa_recursos?: {esta_en_mapa}")
-                    if esta_en_mapa:
-                        print(f"         - recurso_info completo: {recurso_info}")
-                    else:
-                        print(f"         - ⚠️ RECURSO NO ENCONTRADO EN MAPA")
-                        print(f"         - recurso_comp_apu completo: {recurso_comp_apu}")
-                
                 codigo_recurso = recurso_info.get("codigo", "")
                 # Usar siempre el nombre desde recurso_comp_apu (es más confiable que la descripción del mapa)
                 # Solo usar descripción del mapa como fallback si no hay nombre en recurso_comp_apu
@@ -1155,30 +1252,6 @@ def preparar_apus_para_json(
                     motivo_correccion = f"Corregido por unidad '{unidad_nombre}' (hm = EQUIPO)"
                 else:
                     motivo_correccion = f"Tipo desde mapa_recursos (unidad '{unidad_nombre}' no requiere correccion)"
-                
-                # LOG DETALLADO PARA DEBUG (solo en modo prueba)
-                if ID_PRESUPUESTO_PRUEBA:
-                    tipo_costo_recurso_id_recurso = recurso_info.get("tipo_costo_recurso_id", "N/A")
-                    
-                    # Usar mapa_tipos_info en lugar de consultar BD
-                    nombre_tipo_debug = "N/A"
-                    codigo_tipo_debug = "N/A"
-                    
-                    if tipo_costo_recurso_id_recurso != "N/A" and tipo_costo_recurso_id_recurso:
-                        tipo_info_debug = mapa_tipos_info.get(tipo_costo_recurso_id_recurso)
-                        if tipo_info_debug:
-                            nombre_tipo_debug = tipo_info_debug.get("nombre", "N/A")
-                            codigo_tipo_debug = tipo_info_debug.get("codigo", "N/A")
-                    
-                    print(f"      🔍 DEBUG RECURSO APU: {recurso_id_str} ({codigo_recurso})")
-                    print(f"         Descripcion: {descripcion_recurso[:60]}")
-                    print(f"         tipo_costo_recurso_id: {tipo_costo_recurso_id_recurso}")
-                    print(f"         Tipo Costo BD: {nombre_tipo_debug} (codigo: {codigo_tipo_debug})")
-                    print(f"         Tipo inicial desde mapa: {tipo_recurso_original}")
-                    print(f"         Unidad: {unidad_nombre}")
-                    print(f"         Tipo final asignado: {tipo_recurso}")
-                    print(f"         Motivo: {motivo_correccion}")
-                    print()
                 
                 # Obtener cuadrilla desde composicion_apu (siempre se guarda en el monolito)
                 cuadrilla = composicion.get("cuadrilla", 1)
@@ -1244,24 +1317,9 @@ def preparar_apus_para_json(
                 if unidad_nombre.lower() == "hh" or unidad_nombre.lower() == "hm":
                     cuadrilla_guardar = cuadrilla
                 
-                # DEBUG: Mostrar de dónde viene la descripción
-                if ID_PRESUPUESTO_PRUEBA:
-                    descripcion_desde_mapa = recurso_info.get("descripcion", "NO_EN_MAPA")
-                    nombre_desde_comp = recurso_comp_apu.get("nombre", "NO_EN_COMP")
-                    print(f"      [DEBUG DESCRIPCION] recurso_id: {recurso_id_str}, codigo: {codigo_recurso}")
-                    print(f"         - descripcion desde mapa_recursos: '{descripcion_desde_mapa}'")
-                    print(f"         - nombre desde recurso_comp_apu: '{nombre_desde_comp}'")
-                    print(f"         - descripcion_recurso final ANTES validacion: '{descripcion_recurso}'")
-                
                 # Validación final: asegurar que la descripción nunca esté vacía (igual que el archivo antiguo)
                 if not descripcion_recurso or descripcion_recurso.strip() == "":
                     descripcion_recurso = codigo_recurso if codigo_recurso else f"Recurso {recurso_id_str}"
-                    if ID_PRESUPUESTO_PRUEBA:
-                        print(f"         - descripcion_recurso DESPUES validacion (fallback): '{descripcion_recurso}'")
-                
-                if ID_PRESUPUESTO_PRUEBA:
-                    print(f"         - descripcion_recurso FINAL que se guardará: '{descripcion_recurso}'")
-                    print()
                 
                 recurso_embebido = {
                     "id_recurso_apu": f"RAP{orden_recurso:010d}",  # Generar ID único
@@ -1359,17 +1417,15 @@ def procesar_presupuesto_para_json(
         
         print(f"📦 Procesando presupuesto {id_presupuesto} -> {id_presupuesto_hijo} (proyecto: {id_proyecto})")
         
-        # MODO DEBUG: Mostrar encabezado detallado
+        # MODO DEBUG: Mostrar encabezado para logs de actualización de precios
         if ID_PRESUPUESTO_PRUEBA:
             print(f"\n{'='*80}")
-            print(f"🔍 MODO DEBUG ACTIVADO - LOGS DETALLADOS DE MAPEO DE RECURSOS")
+            print(f"🔍 MODO PRUEBA ACTIVADO - LOGS DE ACTUALIZACIÓN DE PRECIOS")
             print(f"{'='*80}")
-            print(f"Se mostrará para cada recurso:")
-            print(f"  - ID del recurso y código")
-            print(f"  - tipo_costo_recurso_id asignado")
-            print(f"  - Tipo de costo en BD (nombre y código)")
-            print(f"  - Tipo mapeado final")
-            print(f"  - Motivo del mapeo")
+            print(f"Se mostrará para cada precio del monolito:")
+            print(f"  - Búsqueda de precio existente (ObjectId y número)")
+            print(f"  - Comparación de precios (anterior vs monolito)")
+            print(f"  - Decisión: actualizar, crear nuevo o omitir")
             print(f"{'='*80}\n")
         
         # ============================================
@@ -1442,6 +1498,83 @@ def procesar_presupuesto_para_json(
             archivo_apus.write(json.dumps(apu_json, ensure_ascii=False) + "\n")
             apus_count += 1
         
+        # LOG DE RECURSOS ÚNICOS (solo en modo prueba)
+        if ID_PRESUPUESTO_PRUEBA and apus_preparados:
+            print(f"\n{'='*100}")
+            print(f"📋 RESUMEN DE RECURSOS ÚNICOS USADOS EN APUs")
+            print(f"{'='*100}\n")
+            
+            # Recopilar información de todos los recursos únicos
+            recursos_resumen = {}  # recurso_id -> info
+            
+            for apu in apus_preparados:
+                for recurso in apu.get("recursos", []):
+                    recurso_id = str(recurso.get("recurso_id", ""))
+                    if recurso_id not in recursos_resumen:
+                        tipo_recurso = recurso.get("tipo_recurso", "MATERIAL")
+                        tipo_abrev = tipo_recurso[:2] if tipo_recurso else "MT"
+                        
+                        recursos_resumen[recurso_id] = {
+                            "tipo": tipo_recurso,
+                            "tipo_abrev": tipo_abrev,
+                            "codigo": recurso.get("codigo_recurso", ""),
+                            "descripcion": recurso.get("descripcion", ""),
+                            "unidad": recurso.get("unidad_medida", ""),
+                            "cantidad_total": 0,
+                            "precio": 0,
+                            "parcial_total": 0,
+                            "usos": 0
+                        }
+                    
+                    # Acumular cantidad y parcial
+                    cantidad = recurso.get("cantidad", 0)
+                    parcial = recurso.get("parcial", 0)
+                    recursos_resumen[recurso_id]["cantidad_total"] += cantidad
+                    recursos_resumen[recurso_id]["parcial_total"] += parcial
+                    recursos_resumen[recurso_id]["usos"] += 1
+                    
+                    # Obtener precio (del precio compartido)
+                    id_precio_recurso = recurso.get("id_precio_recurso")
+                    if id_precio_recurso and id_precio_recurso in mapa_recurso_a_precio:
+                        # Buscar el precio en precios_preparados
+                        for precio_doc in precios_preparados:
+                            if precio_doc.get("id_precio_recurso") == id_precio_recurso:
+                                recursos_resumen[recurso_id]["precio"] = precio_doc.get("precio", 0)
+                                break
+            
+            # Ordenar por tipo y luego por descripción
+            recursos_ordenados = sorted(
+                recursos_resumen.items(),
+                key=lambda x: (x[1]["tipo"], x[1]["descripcion"])
+            )
+            
+            # Mostrar resumen
+            tipo_actual = None
+            for recurso_id, info in recursos_ordenados:
+                # Mostrar separador por tipo
+                if info["tipo"] != tipo_actual:
+                    if tipo_actual is not None:
+                        print("")  # Línea en blanco entre tipos
+                    tipo_actual = info["tipo"]
+                    print(f"{'─'*100}")
+                    print(f"📦 {tipo_actual}")
+                    print(f"{'─'*100}")
+                
+                # Mostrar información del recurso
+                codigo = info["codigo"][:10] if info["codigo"] else "N/A"
+                descripcion = info["descripcion"][:60]
+                unidad = info["unidad"]
+                cantidad_total = round(info["cantidad_total"], 2)
+                precio = info["precio"]
+                parcial_total = round(info["parcial_total"], 2)
+                usos = info["usos"]
+                
+                print(f"{codigo:12} | {descripcion:60} | {unidad:6} | Cant: {cantidad_total:>10.2f} | PU: S/ {precio:>10.2f} | Parcial: S/ {parcial_total:>12.2f} | Usos: {usos}")
+            
+            print(f"\n{'='*100}")
+            print(f"✅ Total de recursos únicos: {len(recursos_resumen)}")
+            print(f"{'='*100}\n")
+        
         print(f"✅ {precios_count} precios compartidos escritos, {apus_count} APUs escritos")
         
     except Exception as e:
@@ -1454,10 +1587,43 @@ def procesar_presupuesto_para_json(
     return precios_count, apus_count, errores
 
 # ============================================
+# CLASE PARA GUARDAR OUTPUT EN ARCHIVO
+# ============================================
+
+class TeeOutput:
+    """Clase que escribe en consola y archivo simultáneamente"""
+    def __init__(self, archivo):
+        self.archivo = archivo
+        self.stdout = sys.stdout
+    
+    def write(self, texto):
+        self.stdout.write(texto)
+        self.archivo.write(texto)
+        self.archivo.flush()
+    
+    def flush(self):
+        self.stdout.flush()
+        self.archivo.flush()
+
+# ============================================
 # EJECUCIÓN PRINCIPAL
 # ============================================
 
 def main():
+    # Crear archivo de salida si está en modo prueba
+    archivo_salida = None
+    stdout_original = sys.stdout
+    tee = None
+    nombre_archivo = None
+    
+    if ID_PRESUPUESTO_PRUEBA:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        nombre_archivo = f"apus_precios_generar_json_{timestamp}.txt"
+        archivo_salida = open(nombre_archivo, "w", encoding="utf-8")
+        tee = TeeOutput(archivo_salida)
+        sys.stdout = tee
+        print(f"📄 Salida guardada en: {nombre_archivo}\n")
+    
     print("\n" + "=" * 60)
     print("🚀 GENERANDO ARCHIVOS JSON PARA APUs Y PRECIOS COMPARTIDOS")
     print("=" * 60 + "\n")
@@ -1558,6 +1724,12 @@ def main():
         else:
             print("\n✅ Sin errores")
         
+        # Restaurar stdout y cerrar archivo si existe
+        if archivo_salida:
+            sys.stdout = stdout_original
+            archivo_salida.close()
+            print(f"📄 Archivo de salida guardado: {nombre_archivo}\n")
+        
         print(f"\n📁 Archivos generados:")
         print(f"   - {ruta_precios}")
         print(f"   - {ruta_apus}")
@@ -1574,6 +1746,13 @@ def main():
         traceback.print_exc()
         sys.exit(1)
     finally:
+        # Restaurar stdout y cerrar archivo si existe
+        if archivo_salida:
+            sys.stdout = stdout_original
+            archivo_salida.close()
+            if ID_PRESUPUESTO_PRUEBA:
+                print(f"📄 Archivo de salida guardado: {nombre_archivo}\n")
+        
         cliente_monolito.close()
         cliente_microservicio.close()
 

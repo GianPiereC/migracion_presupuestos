@@ -18,7 +18,8 @@ import os
 # ============================================
 
 MONOLITO_URI = "mongodb+srv://rramos:i6ayjanM0U7KyGwa@cluster0.xinqt.mongodb.net/inacons2?retryWrites=true&w=majority"
-MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
+MICROSERVICIO_URI="mongodb://localhost:27017/mibasededatostest"
+#MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
 
 def extraer_nombre_db(uri: str) -> str:
     """Extrae el nombre de la base de datos de la URI"""
@@ -785,7 +786,9 @@ def procesar_presupuesto_para_json(
         
         # Crear título raíz si hay huérfanos O si hay títulos referenciados inexistentes
         if elementos_huerfanos or ids_titulos_referenciados_inexistentes:
-            orden_raiz = orden_maximo_raiz + 1
+            # Usar un orden muy alto para que siempre quede al final
+            # reordenar_por_hermanos() le asignará el orden_nuevo y numero_item correctos
+            orden_raiz = 999999
             
             # Si hay elementos huérfanos, usarlos para crear el título raíz
             # Si no hay elementos huérfanos pero hay referencias inexistentes, crear lista vacía
@@ -824,11 +827,14 @@ def procesar_presupuesto_para_json(
             # Reordenar todos los elementos (incluyendo el título raíz)
             elementos_completos, arbol_completo = reordenar_por_hermanos(elementos_completos)
             
-            # Verificar que el título raíz tiene orden_nuevo después de reordenar
+            # Verificar que el título raíz tiene orden_nuevo correcto después de reordenar
             if verbose:
                 for elem in elementos_completos:
                     if elem.get("id_titulo") == titulo_raiz_huerfanos["id_titulo"]:
-                        print(f"✅ Título raíz después de reordenar - orden_nuevo: {elem.get('orden_nuevo')}, numero_item: {elem.get('numero_item')}")
+                        print(f"✅ Título raíz después de reordenar:")
+                        print(f"   - orden_nuevo: {elem.get('orden_nuevo')} (este se guarda en BD)")
+                        print(f"   - numero_item: {elem.get('numero_item')}")
+                        print(f"   - orden original: {elem.get('orden')} (no se usa, solo para ordenar inicialmente)")
                         break
         else:
             # Si no hay huérfanos ni referencias inexistentes, usar elementos ordenados directamente
@@ -950,6 +956,8 @@ def main():
         ids_partidas_existentes = set()
         ids_titulos_mongo_existentes = set()
         ids_partidas_mongo_existentes = set()
+        # Set temporal para rastrear IDs generados en esta ejecución (sin agregar a ids_titulos_existentes)
+        ids_titulos_generados_esta_ejecucion = set()
         
         # Inicializar contador para IDs de títulos raíz (para evitar duplicados)
         # Consultar el último ID de título en la BD al inicio
@@ -972,11 +980,35 @@ def main():
             contador_id_titulo_raiz = 0
         
         def generar_id_titulo_raiz_unico() -> str:
-            """Genera un ID único para títulos raíz incrementando el contador en memoria"""
-            nonlocal contador_id_titulo_raiz
-            contador_id_titulo_raiz += 1
-            id_generado = f"TIT{contador_id_titulo_raiz:010d}"
-            return id_generado
+            """Genera un ID único para títulos raíz incrementando el contador en memoria
+            Verifica que el ID no exista en la BD antes de retornarlo.
+            NOTA: NO agrega el ID a ids_titulos_existentes aquí, se agregará cuando se escriba al JSON"""
+            nonlocal contador_id_titulo_raiz, ids_titulos_existentes, ids_titulos_generados_esta_ejecucion
+            max_intentos = 10000  # Prevenir loops infinitos
+            intentos = 0
+            
+            while intentos < max_intentos:
+                contador_id_titulo_raiz += 1
+                id_generado = f"TIT{contador_id_titulo_raiz:010d}"
+                
+                # Verificar que no esté en los IDs ya generados en esta ejecución (set temporal)
+                # ni en los IDs ya escritos al JSON (ids_titulos_existentes)
+                if id_generado not in ids_titulos_generados_esta_ejecucion and id_generado not in ids_titulos_existentes:
+                    # También verificar en la BD (consulta rápida por índice)
+                    existe_en_bd = db_microservicio["titulos"].find_one(
+                        {"id_titulo": id_generado},
+                        {"_id": 1}  # Solo necesitamos saber si existe, no todos los campos
+                    )
+                    if not existe_en_bd:
+                        # Agregar al set temporal para evitar duplicados en esta ejecución
+                        # pero NO a ids_titulos_existentes (se agregará cuando se escriba al JSON)
+                        ids_titulos_generados_esta_ejecucion.add(id_generado)
+                        return id_generado
+                
+                # Si el ID ya existe, continuar incrementando
+                intentos += 1
+            
+            raise Exception(f"Error: No se pudo generar un ID único después de {max_intentos} intentos")
         
         # 6. Abrir archivos JSON para escritura
         ruta_titulos = os.path.join(DIRECTORIO_JSON, "titulos.json")
@@ -1035,6 +1067,7 @@ def main():
                     presupuestos_con_problemas.append({
                         'id_presupuesto': id_presupuesto,
                         'id_presupuesto_hijo': id_presupuesto_hijo,
+                        'id_proyecto': id_proyecto,
                         'info': info_problemas.copy()
                     })
         
@@ -1053,8 +1086,43 @@ def main():
         
         # Mostrar resumen de presupuestos con problemas
         if presupuestos_con_problemas:
+            # Cargar nombres de proyectos y presupuestos
+            mapa_nombres_proyectos = {}
+            mapa_nombres_presupuestos = {}
+            
+            try:
+                # Cargar nombres de proyectos
+                ids_proyectos = {pto.get('id_proyecto') for pto in presupuestos_con_problemas if pto.get('id_proyecto')}
+                if ids_proyectos:
+                    proyectos = list(db_microservicio["proyectos"].find(
+                        {"id_proyecto": {"$in": list(ids_proyectos)}},
+                        {"id_proyecto": 1, "nombre_proyecto": 1}
+                    ))
+                    for proyecto in proyectos:
+                        mapa_nombres_proyectos[proyecto.get("id_proyecto")] = proyecto.get("nombre_proyecto", "Sin nombre")
+                
+                # Cargar nombres de presupuestos (tanto padre como hijo)
+                ids_presupuestos = set()
+                for pto in presupuestos_con_problemas:
+                    if pto.get('id_presupuesto'):
+                        ids_presupuestos.add(pto['id_presupuesto'])
+                    if pto.get('id_presupuesto_hijo'):
+                        ids_presupuestos.add(pto['id_presupuesto_hijo'])
+                
+                if ids_presupuestos:
+                    presupuestos = list(db_microservicio["presupuestos"].find(
+                        {"id_presupuesto": {"$in": list(ids_presupuestos)}},
+                        {"id_presupuesto": 1, "nombre_presupuesto": 1}
+                    ))
+                    for presupuesto in presupuestos:
+                        mapa_nombres_presupuestos[presupuesto.get("id_presupuesto")] = presupuesto.get("nombre_presupuesto", "Sin nombre")
+            except Exception as e:
+                print(f"⚠️ Error cargando nombres: {e}")
+                import traceback
+                traceback.print_exc()
+            
             print(f"\n⚠️  PRESUPUESTOS CON PROBLEMAS: {len(presupuestos_con_problemas)}")
-            print("-" * 60)
+            print("-" * 100)
             for pto in presupuestos_con_problemas:
                 info = pto['info']
                 problemas = []
@@ -1067,8 +1135,17 @@ def main():
                 if info['titulo_raiz_dinamico']:
                     problemas.append("título REORDENAR dinámico")
                 
-                print(f"   📋 {pto['id_presupuesto']} -> {pto['id_presupuesto_hijo']}: {', '.join(problemas)}")
-            print("-" * 60)
+                # Obtener nombres
+                nombre_proyecto = mapa_nombres_proyectos.get(pto.get('id_proyecto'), 'N/A')
+                nombre_presupuesto_padre = mapa_nombres_presupuestos.get(pto.get('id_presupuesto'), 'N/A')
+                nombre_presupuesto_hijo = mapa_nombres_presupuestos.get(pto.get('id_presupuesto_hijo'), 'N/A')
+                
+                # Mostrar nombres completos sin truncar
+                print(f"   📋 [{pto.get('id_proyecto', 'N/A')}] {nombre_proyecto}")
+                print(f"      Presupuesto: {pto['id_presupuesto']} ({nombre_presupuesto_padre}) -> {pto['id_presupuesto_hijo']} ({nombre_presupuesto_hijo})")
+                print(f"      Problemas: {', '.join(problemas)}")
+                print()
+            print("-" * 100)
         print(f"\n📁 Archivos generados:")
         print(f"   - {ruta_titulos}")
         print(f"   - {ruta_partidas}")
