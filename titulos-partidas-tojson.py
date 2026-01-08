@@ -18,7 +18,15 @@ import os
 # ============================================
 
 MONOLITO_URI = "mongodb+srv://rramos:i6ayjanM0U7KyGwa@cluster0.xinqt.mongodb.net/inacons2?retryWrites=true&w=majority"
-MICROSERVICIO_URI="mongodb://localhost:27017/mibasededatostest"
+
+#uri actual db cluster propio
+MICROSERVICIO_URI="mongodb+srv://piergamer777:Piergamer7.@cluster0.pxshi2d.mongodb.net/presupuestotest"
+
+#uri actual db test 
+##MICROSERVICIO_URI="mongodb+srv://rolandoramos2013:2BE9k3fVdQGWS3c5@cluster0.7r1n9nb.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
+
+
+#MICROSERVICIO_URI="mongodb://localhost:27017/mibasededatostest"
 #MICROSERVICIO_URI = "mongodb+srv://covenderolando_db_user:9GQDM2t066huWgTh@cluster0.fvixtrd.mongodb.net/presupuesto_test?retryWrites=true&w=majority"
 
 def extraer_nombre_db(uri: str) -> str:
@@ -200,6 +208,50 @@ def cargar_ordenes_maximos_por_presupuesto() -> Dict[str, int]:
         return ordenes_maximos
     except Exception as e:
         print(f"⚠️ Error cargando órdenes máximos: {e}")
+        return {}
+
+def cargar_numero_items_existentes_por_presupuesto() -> Dict[str, Set[str]]:
+    """Carga TODOS los numero_item existentes (raíz e hijos) por presupuesto en memoria"""
+    try:
+        # Cargar TODOS los títulos, no solo los raíz
+        titulos = list(db_microservicio["titulos"].find({}, {"id_presupuesto": 1, "numero_item": 1}))
+        
+        numero_items_por_presupuesto = {}
+        for titulo in titulos:
+            id_presupuesto = titulo.get("id_presupuesto")
+            numero_item = titulo.get("numero_item")
+            if id_presupuesto and numero_item:
+                if id_presupuesto not in numero_items_por_presupuesto:
+                    numero_items_por_presupuesto[id_presupuesto] = set()
+                numero_items_por_presupuesto[id_presupuesto].add(str(numero_item))
+        
+        print(f"✅ Cargados numero_item existentes (todos los niveles) para {len(numero_items_por_presupuesto)} presupuestos en memoria")
+        return numero_items_por_presupuesto
+    except Exception as e:
+        print(f"⚠️ Error cargando numero_item existentes: {e}")
+        return {}
+
+def cargar_numero_items_raiz_existentes_por_presupuesto() -> Dict[str, Set[str]]:
+    """Carga SOLO los numero_item de títulos raíz existentes por presupuesto en memoria"""
+    try:
+        # Cargar SOLO títulos raíz (id_titulo_padre: None)
+        titulos_raiz = list(db_microservicio["titulos"].find({
+            "id_titulo_padre": None
+        }, {"id_presupuesto": 1, "numero_item": 1}))
+
+        numero_items_raiz_por_presupuesto = {}
+        for titulo in titulos_raiz:
+            id_presupuesto = titulo.get("id_presupuesto")
+            numero_item = titulo.get("numero_item")
+            if id_presupuesto and numero_item:
+                if id_presupuesto not in numero_items_raiz_por_presupuesto:
+                    numero_items_raiz_por_presupuesto[id_presupuesto] = set()
+                numero_items_raiz_por_presupuesto[id_presupuesto].add(str(numero_item))
+
+        print(f"✅ Cargados numero_item de títulos raíz para {len(numero_items_raiz_por_presupuesto)} presupuestos en memoria")
+        return numero_items_raiz_por_presupuesto
+    except Exception as e:
+        print(f"⚠️ Error cargando numero_item de títulos raíz: {e}")
         return {}
 
 def cargar_detalle_partida_monolito() -> Dict[str, Dict]:
@@ -517,9 +569,19 @@ def preparar_titulos_para_json(
     id_presupuesto_hijo: str, 
     id_proyecto: str,
     ids_existentes: Set[str],
-    ids_mongo_existentes: Set
+    ids_mongo_existentes: Set,
+    numero_items_existentes: Set[str] = None,
+    numero_items_raiz_existentes: Set[str] = None,
+    numero_items_usados_en_presupuesto: Set[str] = None
 ) -> List[Dict]:
-    """Prepara títulos para exportar a JSON"""
+    """Prepara títulos para exportar a JSON. Verifica y ajusta numero_item si hay choques."""
+    if numero_items_existentes is None:
+        numero_items_existentes = set()
+    if numero_items_raiz_existentes is None:
+        numero_items_raiz_existentes = set()
+    if numero_items_usados_en_presupuesto is None:
+        numero_items_usados_en_presupuesto = set()
+
     titulos_preparados = []
     
     for elemento in elementos:
@@ -563,6 +625,60 @@ def preparar_titulos_para_json(
         if not numero_item:
             numero_item = str(orden_nuevo)
         
+        # IMPORTANTE: Verificar si el numero_item choca
+        # Usar conjunto diferente según si es título raíz o hijo
+        es_titulo_raiz = (id_titulo_padre_final is None)
+        conjunto_verificacion = numero_items_raiz_existentes if es_titulo_raiz else numero_items_existentes
+
+        numero_item_original = numero_item
+        if numero_item in conjunto_verificacion or numero_item in numero_items_usados_en_presupuesto:
+            # Hay choque, necesitamos ajustar el numero_item
+            # Estrategia: mantener la estructura jerárquica pero ajustar el último número
+            partes = numero_item.split('.')
+            if len(partes) > 0:
+                try:
+                    ultimo_numero = int(partes[-1])
+                    # Buscar un número disponible empezando desde el siguiente
+                    nuevo_ultimo = ultimo_numero + 1
+                    while True:
+                        partes_temp = partes.copy()
+                        partes_temp[-1] = str(nuevo_ultimo)
+                        numero_item_candidato = '.'.join(partes_temp)
+                        if numero_item_candidato not in conjunto_verificacion and numero_item_candidato not in numero_items_usados_en_presupuesto:
+                            numero_item = numero_item_candidato
+                            break
+                        nuevo_ultimo += 1
+                        # Prevenir loops infinitos
+                        if nuevo_ultimo > ultimo_numero + 10000:
+                            numero_item = f"{numero_item_original}_ajustado"
+                            break
+                except ValueError:
+                    # Si no es numérico, agregar sufijo
+                    numero_item = f"{numero_item_original}_ajustado"
+                    contador_ajuste = 1
+                    while numero_item in conjunto_verificacion or numero_item in numero_items_usados_en_presupuesto:
+                        numero_item = f"{numero_item_original}_ajustado_{contador_ajuste}"
+                        contador_ajuste += 1
+            else:
+                # Caso especial: numero_item sin puntos
+                try:
+                    ultimo_numero = int(numero_item)
+                    nuevo_numero = ultimo_numero + 1
+                    while True:
+                        numero_item_candidato = str(nuevo_numero)
+                        if numero_item_candidato not in conjunto_verificacion and numero_item_candidato not in numero_items_usados_en_presupuesto:
+                            numero_item = numero_item_candidato
+                            break
+                        nuevo_numero += 1
+                        if nuevo_numero > ultimo_numero + 10000:
+                            numero_item = f"{numero_item_original}_ajustado"
+                            break
+                except ValueError:
+                    numero_item = f"{numero_item_original}_ajustado"
+        
+        # Agregar el numero_item usado
+        numero_items_usados_en_presupuesto.add(numero_item)
+        
         titulo_destino = {
             "_id": id_mongo_original,
             "id_titulo": id_titulo,
@@ -598,7 +714,9 @@ def preparar_partidas_para_json(
     ids_titulos_validos: Set[str] = None,
     orden_maximo_raiz: int = 0,
     verbose: bool = False,
-    generar_id_titulo_raiz: callable = None
+    generar_id_titulo_raiz: callable = None,
+    numero_items_raiz_existentes: Set[str] = None,
+    numero_items_usados_en_presupuesto: Set[str] = None
 ) -> Tuple[List[Dict], Optional[Dict]]:
     """Prepara partidas para exportar a JSON (todo desde memoria). Puede crear título raíz si detecta referencias inexistentes."""
     partidas_preparadas = []
@@ -615,7 +733,12 @@ def preparar_partidas_para_json(
         for id_raiz in set(mapa_huerfanos_a_raiz.values()):
             if id_raiz:
                 ids_titulos_validos.add(id_raiz)
-    
+
+    if numero_items_raiz_existentes is None:
+        numero_items_raiz_existentes = set()
+    if numero_items_usados_en_presupuesto is None:
+        numero_items_usados_en_presupuesto = set()
+
     for elemento in elementos:
         if elemento.get("tipo") != "PARTIDA":
             continue
@@ -660,15 +783,28 @@ def preparar_partidas_para_json(
                 # No hay título raíz disponible, crear uno ahora
                 if titulo_raiz_creado is None:
                     orden_raiz = orden_maximo_raiz + 1
+                    numero_item_raiz = str(orden_raiz)
+
+                    # Verificar choques del numero_item antes de crear el título
+                    if numero_item_raiz in numero_items_raiz_existentes or numero_item_raiz in numero_items_usados_en_presupuesto:
+                        # Hay choque, incrementar orden hasta encontrar uno único
+                        while numero_item_raiz in numero_items_raiz_existentes or numero_item_raiz in numero_items_usados_en_presupuesto:
+                            orden_raiz += 1
+                            numero_item_raiz = str(orden_raiz)
+
                     titulo_raiz_creado, mapa_nuevo = crear_titulo_raiz_para_huerfanos_en_memoria(
                         [], id_presupuesto_hijo, id_proyecto, orden_raiz, generar_id_titulo_raiz
                     )
+                    # Asegurar que el numero_item sea correcto
+                    titulo_raiz_creado["numero_item"] = numero_item_raiz
+                    numero_items_usados_en_presupuesto.add(numero_item_raiz)
+
                     # Agregar el título raíz al mapa
                     titulo_raiz = titulo_raiz_creado["id_titulo"]
                     mapa_huerfanos_a_raiz[id_titulo_padre_final] = titulo_raiz
                     ids_titulos_validos.add(titulo_raiz)
                     if verbose:
-                        print(f"✅ Título 'REORDENAR' creado dinámicamente: {titulo_raiz} (orden {orden_raiz}) - {titulo_raiz_creado['descripcion']}")
+                        print(f"✅ Título 'REORDENAR' creado dinámicamente: {titulo_raiz} (orden {orden_raiz}, numero_item {numero_item_raiz}) - {titulo_raiz_creado['descripcion']}")
                 else:
                     titulo_raiz = titulo_raiz_creado["id_titulo"]
                     # Agregar esta referencia al mapa
@@ -739,6 +875,8 @@ def procesar_presupuesto_para_json(
     archivo_partidas,
     mapa_unidades: Dict[ObjectId, str],
     mapa_detalle_partida: Dict[str, Dict],
+    numero_items_existentes: Set[str] = None,
+    numero_items_raiz_existentes: Set[str] = None,  # NUEVO PARÁMETRO
     verbose: bool = False,
     generar_id_titulo_raiz: callable = None
 ) -> Tuple[int, int, int, List[str], Dict, Set[str], Set[str], Set, Set]:
@@ -774,8 +912,17 @@ def procesar_presupuesto_para_json(
                 if not elementos_huerfanos:
                     print(f"   ℹ️  Se creará un título raíz para redirigir estas referencias")
         
-        # Reordenar elementos con padre por hermanos
+        # IMPORTANTE: Primero reordenar elementos válidos (sin inconsistencias)
+        # Luego agregar REORDENAR al final para evitar choques de numero_item
         elementos_con_padre_ordenados, arbol_con_padre = reordenar_por_hermanos(elementos_con_padre)
+        
+        # Calcular el orden máximo de los elementos válidos (títulos raíz)
+        orden_maximo_validos = 0
+        for elem in elementos_con_padre_ordenados:
+            if elem.get("id_titulo_padre") is None:
+                orden_nuevo = elem.get("orden_nuevo", elem.get("orden", 0))
+                if orden_nuevo > orden_maximo_validos:
+                    orden_maximo_validos = orden_nuevo
         
         # Preparar título raíz para huérfanos
         # IMPORTANTE: Crear título raíz si hay huérfanos O si hay títulos referenciados inexistentes
@@ -786,9 +933,36 @@ def procesar_presupuesto_para_json(
         
         # Crear título raíz si hay huérfanos O si hay títulos referenciados inexistentes
         if elementos_huerfanos or ids_titulos_referenciados_inexistentes:
-            # Usar un orden muy alto para que siempre quede al final
-            # reordenar_por_hermanos() le asignará el orden_nuevo y numero_item correctos
-            orden_raiz = 999999
+            # LÓGICA CORREGIDA: Usar el máximo orden entre títulos raíz existentes y títulos a migrar
+            # orden_maximo_raiz considera títulos raíz ya existentes en BD destino
+            # orden_maximo_validos considera títulos raíz que se van a migrar
+            orden_maximo_total = max(orden_maximo_raiz, orden_maximo_validos)
+            orden_raiz = orden_maximo_total + 1
+            numero_item_raiz = str(orden_raiz)
+
+            # Verificar choques SOLO contra numero_item de títulos raíz existentes
+            # NO contra todos los numero_item (que incluye hijos como "1.1", "1.2")
+            if numero_items_raiz_existentes:
+                # Si el numero_item ya existe entre títulos raíz, incrementar hasta encontrar uno único
+                while numero_item_raiz in numero_items_raiz_existentes:
+                    orden_raiz += 1
+                    numero_item_raiz = str(orden_raiz)
+                    if verbose:
+                        print(f"   ⚠️  numero_item '{numero_item_raiz}' ya existe en títulos raíz existentes, incrementando a {orden_raiz}")
+
+            # También verificar contra títulos raíz que se van a migrar en esta ejecución
+            numero_items_raiz_migrados = set()
+            for elem in elementos_con_padre_ordenados:
+                if elem.get("id_titulo_padre") is None:
+                    numero_item_elem = elem.get("numero_item")
+                    if numero_item_elem:
+                        numero_items_raiz_migrados.add(str(numero_item_elem))
+
+            while numero_item_raiz in numero_items_raiz_migrados:
+                orden_raiz += 1
+                numero_item_raiz = str(orden_raiz)
+                if verbose:
+                    print(f"   ⚠️  numero_item '{numero_item_raiz}' ya existe en títulos raíz a migrar, incrementando a {orden_raiz}")
             
             # Si hay elementos huérfanos, usarlos para crear el título raíz
             # Si no hay elementos huérfanos pero hay referencias inexistentes, crear lista vacía
@@ -800,7 +974,7 @@ def procesar_presupuesto_para_json(
             
             info_problemas['titulo_raiz_creado'] = True
             if verbose:
-                print(f"✅ Título 'REORDENAR' creado: {titulo_raiz_huerfanos['id_titulo']} (orden {orden_raiz}) - {titulo_raiz_huerfanos['descripcion']}")
+                print(f"✅ Título 'REORDENAR' creado: {titulo_raiz_huerfanos['id_titulo']} (orden {orden_raiz}, numero_item {numero_item_raiz}) - {titulo_raiz_huerfanos['descripcion']}")
             
             # IMPORTANTE: Mapear TODOS los títulos referenciados inexistentes al título raíz
             # Esto incluye no solo los huérfanos directos, sino también los títulos que son referenciados
@@ -815,27 +989,33 @@ def procesar_presupuesto_para_json(
             for huerfano in elementos_huerfanos:
                 huerfano["id_titulo_padre"] = titulo_raiz_huerfanos["id_titulo"]
             
-            # Agregar el título raíz PRIMERO a elementos_completos para que sea procesado correctamente
+            # IMPORTANTE: NO reordenar todos los elementos juntos
+            # En su lugar, agregar REORDENAR al final con orden y numero_item ya calculados
+            # para evitar que quede con numero_item "1"
+            titulo_raiz_huerfanos["orden_nuevo"] = orden_raiz
+            titulo_raiz_huerfanos["numero_item"] = numero_item_raiz
+            
+            # Agregar el título raíz al final de elementos_completos
             elementos_completos.append(titulo_raiz_huerfanos)
             
-            # Luego agregar los huérfanos (si los hay)
+            # Luego agregar los huérfanos (si los hay) - estos ya tienen el título raíz como padre
             for huerfano in elementos_huerfanos:
                 elementos_completos.append(huerfano)
             
             titulos_raiz_creados = 1
             
-            # Reordenar todos los elementos (incluyendo el título raíz)
-            elementos_completos, arbol_completo = reordenar_por_hermanos(elementos_completos)
+            # Reordenar solo los huérfanos (no el título raíz, que ya tiene su orden fijo)
+            if elementos_huerfanos:
+                # Reordenar los huérfanos como hijos del título raíz
+                elementos_huerfanos_ordenados, _ = reordenar_por_hermanos(elementos_huerfanos)
+                # Actualizar elementos_completos con los huérfanos reordenados
+                elementos_completos = elementos_con_padre_ordenados + [titulo_raiz_huerfanos] + elementos_huerfanos_ordenados
             
-            # Verificar que el título raíz tiene orden_nuevo correcto después de reordenar
             if verbose:
-                for elem in elementos_completos:
-                    if elem.get("id_titulo") == titulo_raiz_huerfanos["id_titulo"]:
-                        print(f"✅ Título raíz después de reordenar:")
-                        print(f"   - orden_nuevo: {elem.get('orden_nuevo')} (este se guarda en BD)")
-                        print(f"   - numero_item: {elem.get('numero_item')}")
-                        print(f"   - orden original: {elem.get('orden')} (no se usa, solo para ordenar inicialmente)")
-                        break
+                print(f"✅ Título raíz configurado:")
+                print(f"   - orden_nuevo: {titulo_raiz_huerfanos.get('orden_nuevo')} (este se guarda en BD)")
+                print(f"   - numero_item: {titulo_raiz_huerfanos.get('numero_item')}")
+                print(f"   - orden máximo válidos: {orden_maximo_validos}")
         else:
             # Si no hay huérfanos ni referencias inexistentes, usar elementos ordenados directamente
             elementos_completos = elementos_con_padre_ordenados
@@ -851,9 +1031,12 @@ def procesar_presupuesto_para_json(
         if titulo_raiz_huerfanos:
             ids_titulos_validos.add(titulo_raiz_huerfanos["id_titulo"])
         
+        # Crear set compartido para numero_item usados en este presupuesto
+        numero_items_usados_en_presupuesto = set()
+
         # Preparar títulos y partidas
         titulos_preparados = preparar_titulos_para_json(
-            elementos_completos, mapa_huerfanos_a_raiz, id_presupuesto_hijo, id_proyecto, ids_titulos_existentes, ids_titulos_mongo_existentes
+            elementos_completos, mapa_huerfanos_a_raiz, id_presupuesto_hijo, id_proyecto, ids_titulos_existentes, ids_titulos_mongo_existentes, numero_items_existentes, numero_items_raiz_existentes, numero_items_usados_en_presupuesto
         )
         
         # Agregar los títulos preparados a los títulos válidos
@@ -861,7 +1044,7 @@ def procesar_presupuesto_para_json(
             ids_titulos_validos.add(titulo.get("id_titulo"))
         
         partidas_preparadas, titulo_raiz_creado_dinamico = preparar_partidas_para_json(
-            elementos_completos, mapa_huerfanos_a_raiz, id_presupuesto_hijo, id_proyecto, ids_partidas_existentes, ids_partidas_mongo_existentes, mapa_unidades, mapa_detalle_partida, ids_titulos_validos, orden_maximo_raiz, verbose, generar_id_titulo_raiz
+            elementos_completos, mapa_huerfanos_a_raiz, id_presupuesto_hijo, id_proyecto, ids_partidas_existentes, ids_partidas_mongo_existentes, mapa_unidades, mapa_detalle_partida, ids_titulos_validos, orden_maximo_raiz, verbose, generar_id_titulo_raiz, numero_items_raiz_existentes, numero_items_usados_en_presupuesto
         )
         
         # Si se creó un título raíz dinámicamente, agregarlo a los títulos preparados
@@ -870,7 +1053,63 @@ def procesar_presupuesto_para_json(
             titulos_raiz_creados += 1
             if verbose:
                 print(f"✅ Título raíz dinámico agregado a títulos preparados")
-        
+
+        # VERIFICACIÓN FINAL: Verificar que no hay choques de numero_item en títulos raíz
+        numero_items_raiz_en_este_presupuesto = set()
+        choques_detectados = []
+
+        for titulo in titulos_preparados:
+            if titulo.get("id_titulo_padre") is None:  # Solo títulos raíz
+                numero_item = titulo.get("numero_item")
+                id_titulo = titulo.get("id_titulo")
+                if numero_item:
+                    if numero_item in numero_items_raiz_en_este_presupuesto:
+                        choques_detectados.append(f"Título {id_titulo}: numero_item '{numero_item}' duplicado en migración")
+                    if numero_item in numero_items_raiz_existentes:
+                        choques_detectados.append(f"Título {id_titulo}: numero_item '{numero_item}' choca con título existente en BD")
+                    numero_items_raiz_en_este_presupuesto.add(numero_item)
+
+        if choques_detectados:
+            error_msg = f"CRÍTICO: Choques de numero_item detectados en presupuesto {id_presupuesto}: " + "; ".join(choques_detectados)
+            print(f"❌ {error_msg}")
+            errores.append(error_msg)
+            # No continuar con la escritura si hay choques críticos
+            return titulos_count, partidas_count, titulos_raiz_creados, errores, info_problemas, ids_titulos_existentes, ids_partidas_existentes, ids_titulos_mongo_existentes, ids_partidas_mongo_existentes
+
+        # VERIFICACIÓN DEL INDEX COMPUESTO: numero_item + id_proyecto + id_presupuesto
+        index_simulado = set()
+        choques_index = []
+
+        for titulo in titulos_preparados:
+            if titulo.get("id_titulo_padre") is None:  # Solo títulos raíz
+                numero_item = titulo.get("numero_item")
+                id_proyecto_titulo = titulo.get("id_proyecto")
+                id_presupuesto_titulo = titulo.get("id_presupuesto")
+                id_titulo = titulo.get("id_titulo")
+
+                if numero_item and id_proyecto_titulo and id_presupuesto_titulo:
+                    clave_index = (numero_item, id_proyecto_titulo, id_presupuesto_titulo)
+                    if clave_index in index_simulado:
+                        choques_index.append(f"Título {id_titulo}: clave index duplicada en migración {clave_index}")
+                    # También verificar contra títulos raíz existentes en BD
+                    if numero_item in numero_items_raiz_existentes:
+                        # Esto ya debería estar cubierto por la verificación anterior, pero por seguridad
+                        choques_index.append(f"Título {id_titulo}: clave index choca con BD existente {clave_index}")
+                    index_simulado.add(clave_index)
+
+        if choques_index:
+            error_msg = f"CRÍTICO: Choques de index compuesto detectados en presupuesto {id_presupuesto}: " + "; ".join(choques_index)
+            print(f"❌ {error_msg}")
+            errores.append(error_msg)
+            # No continuar con la escritura si hay choques críticos
+            return titulos_count, partidas_count, titulos_raiz_creados, errores, info_problemas, ids_titulos_existentes, ids_partidas_existentes, ids_titulos_mongo_existentes, ids_partidas_mongo_existentes
+
+        if verbose and index_simulado:
+            print(f"✅ Verificación de index compuesto: {len(index_simulado)} claves únicas verificadas")
+
+        if verbose and numero_items_raiz_en_este_presupuesto:
+            print(f"✅ Verificación de numero_item raíz: {len(numero_items_raiz_en_este_presupuesto)} títulos raíz, todos con numero_item únicos")
+
         # Escribir a archivos JSON (formato JSONL: un documento por línea con ObjectId extendido)
         for titulo in titulos_preparados:
             titulo_json = convertir_objectid_a_mongo_json(titulo)
@@ -949,9 +1188,12 @@ def main():
         presupuestos_hijo_con_proyecto = cargar_presupuestos_hijo_con_proyecto()
         ordenes_maximos = cargar_ordenes_maximos_por_presupuesto()
         mapa_detalle_partida = cargar_detalle_partida_monolito()
+        numero_items_existentes_por_presupuesto = cargar_numero_items_existentes_por_presupuesto()
+        numero_items_raiz_existentes_por_presupuesto = cargar_numero_items_raiz_existentes_por_presupuesto()
         print("✅ Todos los datos globales cargados en memoria\n")
         
         # 5. Inicializar sets para evitar duplicados y contador para IDs de títulos raíz
+        modo_prueba = bool(ID_PRESUPUESTO_PRUEBA)
         ids_titulos_existentes = set()
         ids_partidas_existentes = set()
         ids_titulos_mongo_existentes = set()
@@ -1021,7 +1263,6 @@ def main():
             total_titulos = 0
             total_partidas = 0
             total_titulos_raiz = 0
-            modo_prueba = bool(ID_PRESUPUESTO_PRUEBA)
             presupuestos_con_problemas = []  # Lista de dicts con info de problemas
             
             for idx, id_presupuesto in enumerate(ids_presupuestos, 1):
@@ -1044,7 +1285,9 @@ def main():
                     continue
                 
                 orden_maximo_raiz = ordenes_maximos.get(id_presupuesto_hijo, 0)
-                
+                numero_items_existentes = numero_items_existentes_por_presupuesto.get(id_presupuesto_hijo, set())
+                numero_items_raiz_existentes = numero_items_raiz_existentes_por_presupuesto.get(id_presupuesto_hijo, set())
+
                 if modo_prueba:
                     print(f"[{idx}/{len(ids_presupuestos)}] 📦 Procesando: {id_presupuesto} -> {id_presupuesto_hijo}")
                 else:
@@ -1055,7 +1298,7 @@ def main():
                 titulos, partidas, titulos_raiz, errores, info_problemas, ids_titulos_existentes, ids_partidas_existentes, ids_titulos_mongo_existentes, ids_partidas_mongo_existentes = procesar_presupuesto_para_json(
                     id_presupuesto, id_presupuesto_hijo, id_proyecto, titulos_presupuesto, orden_maximo_raiz,
                     ids_titulos_existentes, ids_partidas_existentes, ids_titulos_mongo_existentes, ids_partidas_mongo_existentes,
-                    archivo_titulos, archivo_partidas, mapa_unidades, mapa_detalle_partida, modo_prueba, generar_id_titulo_raiz_unico
+                    archivo_titulos, archivo_partidas, mapa_unidades, mapa_detalle_partida, numero_items_existentes, numero_items_raiz_existentes, modo_prueba, generar_id_titulo_raiz_unico
                 )
                 total_titulos += titulos
                 total_partidas += partidas

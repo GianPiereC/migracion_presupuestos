@@ -1,0 +1,87 @@
+# Entorno virtual Python
+venv/
+env/
+ENV/
+
+# Archivos de bytecode de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Archivos de distribución
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Archivos de instalación de PyInstaller
+*.manifest
+*.spec
+
+# Archivos de instalación de Installer
+*.exe
+*.exe~
+*.dll
+*.lib
+
+# Archivos de log
+*.log
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Archivos de base de datos temporales
+*.db
+*.sqlite
+*.sqlite3
+
+# Archivos de configuración local
+.env
+.env.local
+.env.production
+.env.staging
+
+# Archivos de IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Archivos del sistema operativo
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Archivos de testing
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+
+# Archivos de documentación generada
+htmlcov/
+.tox/
+.nox/
+.pytest_cache/
+.mypy_cache/
